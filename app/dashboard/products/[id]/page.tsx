@@ -274,15 +274,24 @@ export default function ProductDetailPage({ params }: { params: { id: string } }
     setSaving(true);
     try {
       // Clean variants: ensure proper types before PATCH
-      const formattedVariants = variants.map((v) => ({
-        id: v.id,
-        price: v.price,
-        compare_at_price: v.compare_at_price === "" ? null : v.compare_at_price,
-        sku: v.sku === "" ? null : v.sku,
-        barcode: v.barcode === "" ? null : v.barcode,
-        inventory_item_id: v.inventory_item_id,
-        inventory_quantity: v.inventory_quantity,
-      }));
+      // Shopify owns stock. Send a quantity only for variants whose stock field was actually edited on this
+      // page; sending every variant's (possibly minutes-old) quantity on each save overwrote stock that was
+      // changed in Shopify, by a sale, or by a scan since the page loaded.
+      const loadedQty = new Map<string, number>(
+        ((product as any)?.variants || []).map((pv: any) => [String(pv.id), Number(pv.inventory_quantity)])
+      );
+      const formattedVariants = variants.map((v) => {
+        const stockEdited = loadedQty.has(String(v.id)) && Number(v.inventory_quantity) !== loadedQty.get(String(v.id));
+        return {
+          id: v.id,
+          price: v.price,
+          compare_at_price: v.compare_at_price === "" ? null : v.compare_at_price,
+          sku: v.sku === "" ? null : v.sku,
+          barcode: v.barcode === "" ? null : v.barcode,
+          inventory_item_id: v.inventory_item_id,
+          ...(stockEdited ? { inventory_quantity: v.inventory_quantity } : {}),
+        };
+      });
 
       // Filter out any existing visibility tags from the user's manual tag list
       let cleanTags = tags

@@ -148,6 +148,27 @@ async function dataRetention() {
   console.log(`[jobs] data-retention ${formatRetentionSummary(r)}`);
 }
 
+/**
+ * Orders typed into Shopify admin (WhatsApp orders) arrive by webhook only. This imports any recent Shopify order
+ * the dashboard does not have (lib/services/shopifyOrderImport.ts), so a dead webhook can no longer hide them.
+ */
+async function shopifyOrderImport() {
+  const { importMissedShopifyOrders } = await import('@/lib/services/shopifyOrderImport');
+  const r = await importMissedShopifyOrders();
+  if (r.imported.length > 0 || r.failed.length > 0) {
+    console.warn(`[jobs] shopify-order-import imported ${r.imported.length} order(s) the webhook had not delivered: ${r.imported.join(', ')}${r.failed.length ? ` | failed: ${r.failed.map((f) => `${f.name} (${f.error})`).join('; ')}` : ''}`);
+  }
+}
+
+/**
+ * Shopify deletes a webhook subscription after repeated failed deliveries, and registration used to happen only when
+ * someone pressed a sync / refresh button. Registering is idempotent (it lists first), so do it every hour.
+ */
+async function shopifyWebhookEnsure() {
+  const { registerWebhooks } = await import('@/lib/shopify-webhooks');
+  await registerWebhooks();
+}
+
 /** Delay until the next HH:MM in IST (UTC+5:30), for the once-a-day jobs. */
 function msUntilNextIst(hour: number, minute: number): number {
   const IST_OFFSET_MS = 5.5 * 60 * 60_000;
@@ -181,6 +202,8 @@ const JOBS: Job[] = [
   { name: 'shipment-sync', everyMs: 15 * 60_000, firstRunMs: 160_000, run: shipmentSync },
   { name: 'refund-retry', everyMs: 10 * 60_000, firstRunMs: 180_000, run: refundRetry },
   { name: 'shopify-lifecycle-sync', everyMs: 10 * 60_000, firstRunMs: 200_000, run: shopifyLifecycleSync },
+  { name: 'shopify-order-import', everyMs: 5 * 60_000, firstRunMs: 220_000, run: shopifyOrderImport },
+  { name: 'shopify-webhook-ensure', everyMs: 60 * 60_000, firstRunMs: 60_000, run: shopifyWebhookEnsure },
   // Once a day at 06:30 IST, after Supabase's daily backup (~05:53 IST). Several instances all fire then; the job's advisory lock lets one run.
   { name: 'data-retention', everyMs: 24 * 60 * 60_000, firstRunMs: msUntilNextIst(6, 30), run: dataRetention },
 ];
