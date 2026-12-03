@@ -7,6 +7,7 @@
  * overlapping runs never message a customer twice.
  */
 import db from '@/lib/db';
+import { shouldLogThrottled } from '@/lib/log-throttle';
 import * as templates from '@/lib/whatsapp/templates';
 import { runBroadcastInBackground, sendCampaignRecipient, finalizeCampaignIfComplete, SENDER_MAP } from '@/app/api/whatsapp/broadcast/helper';
 import { WhatsAppService } from '@/lib/services/whatsapp.service';
@@ -38,13 +39,23 @@ const STALE_CLAIM_MS = 15 * 60 * 1000;
  */
 async function claimRecoveryStage(cartId: string, stage: number, templateName: string, phone: string): Promise<boolean> {
   const body = `Cart Recovery Step ${stage} claiming ${cartId}`;
-  try {
-    await db.whatsAppMessage.create({
-      data: { direction: 'outbound', phoneNumber: phone, cartId, recoveryStage: stage, status: 'processing', templateName, body, sentAt: new Date() },
-    });
-    return true;
-  } catch (err: any) {
-    if (err?.code !== 'P2002') throw err;
+  // Look before inserting. A cart whose step row already exists (failed, or still in flight) comes back here on
+  // every 5-minute run; inserting blindly hit the (cart_id, recovery_stage) unique index each time, and Prisma
+  // logs every refused insert as an error even though it is caught: hundreds of "Unique constraint failed" lines.
+  const existing = await db.whatsAppMessage.findUnique({
+    where: { cartId_recoveryStage: { cartId, recoveryStage: stage } },
+    select: { id: true },
+  });
+  if (!existing) {
+    try {
+      await db.whatsAppMessage.create({
+        data: { direction: 'outbound', phoneNumber: phone, cartId, recoveryStage: stage, status: 'processing', templateName, body, sentAt: new Date() },
+      });
+      return true;
+    } catch (err: any) {
+      // Another run created it between the look and the insert: it owns the claim.
+      if (err?.code !== 'P2002') throw err;
+    }
   }
   const { count } = await db.whatsAppMessage.updateMany({
     where: { cartId, recoveryStage: stage, status: 'processing', sentAt: { lt: new Date(Date.now() - STALE_CLAIM_MS) } },
@@ -743,7 +754,7 @@ export async function runWhatsAppScheduler(): Promise<{ success: boolean; result
           if (elapsedMinutes >= delay1 && elapsedMinutes <= STEP1_MAX_IDLE_MINUTES) {
             if (await convertedByOrder()) continue;
             if (!(await claimRecoveryStage(cart.id, 1, step1Template, formattedPhone))) {
-              console.log(`[Scheduler] Cart ${cart.id} Step 1 already claimed or attempted, skipping.`);
+              if (shouldLogThrottled(`sched:claimed:${cart.id}:1`, 6 * 60 * 60_000)) console.log(`[Scheduler] Cart ${cart.id} Step 1 already claimed or attempted, skipping.`);
               continue;
             }
 
@@ -838,7 +849,7 @@ export async function runWhatsAppScheduler(): Promise<{ success: boolean; result
           if (elapsedMinutes >= delay2 && elapsedSinceLast >= Math.max(15, delay2 - delay1)) {
             if (await convertedByOrder()) continue;
             if (!(await claimRecoveryStage(cart.id, 2, step2Template, formattedPhone))) {
-              console.log(`[Scheduler] Cart ${cart.id} Step 2 already claimed or attempted, skipping.`);
+              if (shouldLogThrottled(`sched:claimed:${cart.id}:2`, 6 * 60 * 60_000)) console.log(`[Scheduler] Cart ${cart.id} Step 2 already claimed or attempted, skipping.`);
               continue;
             }
 
@@ -926,7 +937,7 @@ export async function runWhatsAppScheduler(): Promise<{ success: boolean; result
           if (elapsedMinutes >= delay3 && elapsedSinceLast >= 1440) {
             if (await convertedByOrder()) continue;
             if (!(await claimRecoveryStage(cart.id, 3, step3Template, formattedPhone))) {
-              console.log(`[Scheduler] Cart ${cart.id} Step 3 already claimed or attempted, skipping.`);
+              if (shouldLogThrottled(`sched:claimed:${cart.id}:3`, 6 * 60 * 60_000)) console.log(`[Scheduler] Cart ${cart.id} Step 3 already claimed or attempted, skipping.`);
               continue;
             }
 
