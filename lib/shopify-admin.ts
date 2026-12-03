@@ -308,22 +308,58 @@ async function remintShopifyTokenAfter401(): Promise<boolean> {
   }
 }
 
-async function shopifyPost<T>(endpoint: string, body: unknown, customHeaders?: Record<string, string>): Promise<T> {
+/**
+ * Thrown by a non-idempotent POST (order creation) when Shopify may or may not have processed it:
+ * a 5xx, a timeout or a dropped connection. The caller must look the order up before sending again.
+ */
+export class ShopifyAmbiguousWriteError extends Error {
+  readonly ambiguous = true;
+  constructor(message: string) {
+    super(message);
+    this.name = 'ShopifyAmbiguousWriteError';
+  }
+}
+
+async function shopifyPost<T>(
+  endpoint: string,
+  body: unknown,
+  customHeaders?: Record<string, string>,
+  opts?: { retryServerErrors?: boolean }
+): Promise<T> {
+  // Retrying a 5xx or a timeout is only safe when the request is idempotent. Shopify's REST orders API
+  // ignores Idempotency-Key, and a 502/504 can arrive after the order was already created, so a blind
+  // retry made a second order. 429 is always safe: Shopify rejected the request before processing it.
+  const retryServerErrors = opts?.retryServerErrors !== false;
   const url = await adminUrl(endpoint);
   const MAX = 4;
   let didForceTokenRefresh = false;
   for (let attempt = 0; attempt < MAX; attempt++) {
     const baseHeaders = await headers();
     const requestHeaders = { ...baseHeaders, ...(customHeaders || {}) };
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: requestHeaders,
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(20_000),
-    });
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: requestHeaders,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(20_000),
+      });
+    } catch (networkErr: any) {
+      if (retryServerErrors) throw networkErr;
+      throw new ShopifyAmbiguousWriteError(
+        `Shopify API: POST ${endpoint} timed out or lost the connection (${String(networkErr?.message || networkErr).slice(0, 120)}); the request may have been processed`
+      );
+    }
 
     if (res.ok) {
       return res.json();
+    }
+
+    if (!retryServerErrors && res.status >= 500) {
+      const text = await res.text().catch(() => '');
+      throw new ShopifyAmbiguousWriteError(
+        `Shopify API ${res.status}: ${String(text).slice(0, 200)} (the request may have been processed)`
+      );
     }
 
     if (res.status === 401 && !didForceTokenRefresh && (await remintShopifyTokenAfter401())) {
@@ -516,8 +552,66 @@ export async function createOrder(order: any, options?: { idempotencyKey?: strin
     }
   }
 
-  const data = await shopifyPost<{ order: ShopifyOrder }>('orders.json', { order: normalized }, customHeaders);
+  const data = await shopifyPost<{ order: ShopifyOrder }>('orders.json', { order: normalized }, customHeaders, { retryServerErrors: false });
   return data.order;
+}
+
+export function orderCarriesInternalNumber(o: any, target: string): boolean {
+  const want = target.replace(/^#/, '').toUpperCase();
+  const tags = String(o?.tags || '').split(',').map((t) => t.trim().toLowerCase());
+  if (tags.includes(`zb_uid:${want.toLowerCase()}`) || tags.includes(`zb-order-${want.toLowerCase()}`)) return true;
+  const attrs: any[] = Array.isArray(o?.note_attributes) ? o.note_attributes : [];
+  return attrs.some((a) => a?.name === 'internal_order_number' && String(a?.value || '').toUpperCase() === want);
+}
+
+/**
+ * Duplicate guard for order creation: is there already a Shopify order for this internal number?
+ *
+ * Unlike findShopifyOrderByInternalNumber this never reads from the in-memory GET cache (3 min TTL, which
+ * also serves stale answers on 429/5xx: an earlier "no order yet" was returned again right after Shopify
+ * had created the order, so the retry created a second one) and does not depend on Shopify's search
+ * index (eventually consistent for tags). It lists the orders of the last `windowHours` straight from the
+ * REST list endpoint, which is read-after-write consistent, and matches the exact zb_uid / zb-order tag or
+ * the internal_order_number attribute. It FAILS CLOSED: if the lookup itself errors it throws, so the
+ * caller does not create an order it could not rule out.
+ */
+export async function findShopifyOrderForDedupe(
+  internalOrderNumber: string,
+  opts: { windowHours?: number } = {}
+): Promise<ShopifyOrder | null> {
+  const target = (internalOrderNumber || '').trim();
+  if (!target) return null;
+
+  const since = new Date(Date.now() - (opts.windowHours ?? 72) * 3_600_000).toISOString();
+  const first = new URL(await adminUrl('orders.json'));
+  first.searchParams.set('status', 'any');
+  first.searchParams.set('limit', '250');
+  first.searchParams.set('created_at_min', since);
+  first.searchParams.set('fields', 'id,name,tags,note_attributes,created_at');
+  let url: string | undefined = first.toString();
+
+  for (let page = 0; url && page < 8; page++) {
+    let res: Response | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      res = await fetch(url, { method: 'GET', headers: await headers(), cache: 'no-store', signal: AbortSignal.timeout(15_000) });
+      if (res.status === 429) {
+        const ra = parseInt(res.headers.get('Retry-After') || '0', 10);
+        await new Promise((r) => setTimeout(r, (ra > 0 ? ra * 1000 : 1000 * (attempt + 1))));
+        continue;
+      }
+      break;
+    }
+    if (!res || !res.ok) throw new Error(`Shopify API ${res?.status ?? 'n/a'}: could not verify whether order ${target} already exists`);
+    const data = await res.json();
+    const hit = (data?.orders || []).find((o: any) => orderCarriesInternalNumber(o, target));
+    if (hit) return hit as ShopifyOrder;
+    const link: string = res.headers.get('Link') || '';
+    const m: RegExpMatchArray | null | undefined = link.split(',').find((l: string) => l.includes('rel="next"'))?.match(/<([^>]+)>/);
+    url = m ? m[1] : undefined;
+  }
+
+  // Older than the window (a late retry): the name/tag search is reliable by then.
+  return findShopifyOrderByInternalNumber(target);
 }
 
 /**

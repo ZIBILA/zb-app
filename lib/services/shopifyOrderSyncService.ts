@@ -1,6 +1,6 @@
 import { shopifyDiscountCodes, totalAfterStoreCredit } from '@/lib/order-totals';
 import prisma from '@/lib/db';
-import { createOrder, findShopifyOrderByInternalNumber, fetchOrder } from '@/lib/shopify-admin';
+import { createOrder, findShopifyOrderByInternalNumber, findShopifyOrderForDedupe, fetchOrder } from '@/lib/shopify-admin';
 import { normalizeOrderShippingAddress } from '@/lib/order-shipping-address';
 import { toE164 } from '@/lib/shopify-phone';
 import { normalizeVariantId } from '@/lib/snap/catalog-id';
@@ -284,7 +284,7 @@ export async function syncOrderToShopify(orderId: string, options?: SyncOptions)
     const universalOrderNumber = order.internalOrderNumber || `ZB${order.id.slice(-6).toUpperCase()}`;
 
     // 4. FIX 4: Pre-create existence check in Shopify (self-heal linking)
-    const existingShopifyOrder = await findShopifyOrderByInternalNumber(universalOrderNumber);
+    const existingShopifyOrder = await findShopifyOrderForDedupe(universalOrderNumber);
     if (existingShopifyOrder && existingShopifyOrder.id) {
       const foundShopifyOrderId = String(existingShopifyOrder.id);
       const foundShopifyOrderName = existingShopifyOrder.name || null;
@@ -658,7 +658,7 @@ export async function syncOrderToShopify(orderId: string, options?: SyncOptions)
         return await createOrder(payload, { idempotencyKey });
       } catch (err: any) {
         if (!isInventoryReservationError(err)) throw err;
-        const already = await findShopifyOrderByInternalNumber(universalOrderNumber);
+        const already = await findShopifyOrderForDedupe(universalOrderNumber);
         if (already?.id) return already;
         console.warn(`[ShopifyOrderSync] ${order.id}: Shopify refused to reserve stock (${String(err?.message || '').slice(0, 160)}); creating the paid order ignoring the stock policy`);
         inventoryOverridden = true;
@@ -684,7 +684,7 @@ export async function syncOrderToShopify(orderId: string, options?: SyncOptions)
       // Last resort for a contact-field clash Shopify still reports: make sure the
       // first attempt created nothing, then send the order without the top-level
       // contact identity (shipping address keeps name/phone for delivery).
-      const already = await findShopifyOrderByInternalNumber(universalOrderNumber);
+      const already = await findShopifyOrderForDedupe(universalOrderNumber);
       if (already?.id) {
         createdOrder = already;
       } else {
@@ -762,7 +762,13 @@ export async function syncOrderToShopify(orderId: string, options?: SyncOptions)
       });
       const orderNum = order?.internalOrderNumber;
       if (orderNum) {
-        const found = await findShopifyOrderByInternalNumber(orderNum);
+        // After a timeout / 5xx Shopify may still be finishing the create: look a few times before giving up.
+        const ambiguous = (err as any)?.ambiguous === true || classifyShopifySyncError(err).kind === 'timeout';
+        let found: any = await findShopifyOrderForDedupe(orderNum);
+        for (let i = 0; ambiguous && !found?.id && i < 3; i++) {
+          await new Promise((r) => setTimeout(r, 3000));
+          found = await findShopifyOrderForDedupe(orderNum);
+        }
         if (found && found.id) {
           const recoveredId = String(found.id);
           const recoveredName = found.name || null;
