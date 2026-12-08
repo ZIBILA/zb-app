@@ -84,7 +84,7 @@ function SettingsRow({
           {description && <span className="text-[10px] text-foreground/40 font-bold uppercase tracking-[0.3em] leading-none">{description}</span>}
         </div>
       </div>
-      <div className="flex-1 w-full md:max-w-md flex justify-end">
+      <div className="flex-1 w-full md:min-w-[18rem] md:max-w-md flex justify-end">
         {children}
       </div>
     </div>
@@ -270,7 +270,7 @@ export default function AdminSettingsPage() {
 
         {/* Logistics Group */}
         <SettingsGroup title="Logistics Services" icon={Truck}>
-           <SettingsRow label="New Shiprocket Email" icon={Zap} description="API user email. Once email and password are saved, all new bookings use this account">
+           <SettingsRow label="New Shiprocket Email" icon={Zap} description="API user email, used for all new bookings">
               <InputField value={settings.shiprocketNewEmail!} onChange={set('shiprocketNewEmail')} />
            </SettingsRow>
            <SettingsRow label="New Shiprocket Password" icon={Zap} description="API user password">
