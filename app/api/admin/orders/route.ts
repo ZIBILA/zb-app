@@ -6,19 +6,9 @@ import { enrichItemsWithSize } from '@/lib/enrichSize';
 import { resolveStoredCodUpfrontPaid, DEFAULT_COD_UPFRONT_AMOUNT } from '@/lib/cod-upfront';
 import { parseLinkedId } from '@/lib/linkedIds';
 import { isLogisticsFilter, LOGISTICS_BUCKET_STATUSES, pickActiveOutboundShipment, shipmentAwb, REVERSE_SHIPMENT_TYPES } from '@/lib/logistics/status';
-import { IS_CANCELLED_WHERE, WAS_PLACED_WHERE, NEVER_PLACED_WHERE, cancellationSource, isOrderCancelled } from '@/lib/order-filters';
+import { COD_ORDER_WHERE, IS_CANCELLED_WHERE, WAS_PLACED_WHERE, NEVER_PLACED_WHERE, cancellationSource, isOrderCancelled } from '@/lib/order-filters';
 
 /** Same definition of "COD order" the rest of the app uses (see isCodOrder below). */
-const COD_ORDER_WHERE = {
-  OR: [
-    { paymentMethod: { equals: 'cod', mode: 'insensitive' } },
-    { tags: { contains: 'cod', mode: 'insensitive' } },
-    { note: { contains: 'cod order', mode: 'insensitive' } },
-    { note: { contains: 'upfront fee paid', mode: 'insensitive' } },
-    { paymentStatus: { in: ['cod_upfront_paid', 'partially_paid'] } },
-  ],
-} as const;
-
 const PAID_LIKE = ['paid', 'PAID', 'success', 'SUCCESS'];
 const COD_PAID_LIKE = [...PAID_LIKE, 'cod_upfront_paid', 'partially_paid'];
 const REFUNDED_LIKE = ['refunded', 'REFUNDED', 'partially_refunded', 'PARTIALLY_REFUNDED'];

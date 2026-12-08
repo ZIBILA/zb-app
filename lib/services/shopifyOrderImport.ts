@@ -25,6 +25,8 @@ export interface OrderImportResult {
   skippedOurs: number;
   imported: string[];
   failed: { name: string; error: string }[];
+  /** More Shopify pages existed than maxPages allowed. */
+  truncated?: boolean;
 }
 
 export function isOurOwnShopifyOrder(o: any): boolean {
@@ -35,7 +37,7 @@ export function isOurOwnShopifyOrder(o: any): boolean {
 }
 
 export async function importMissedShopifyOrders(
-  opts: { hours?: number; minAgeMs?: number; maxImports?: number } = {}
+  opts: { hours?: number; minAgeMs?: number; maxImports?: number; maxPages?: number; dryRun?: boolean; silent?: boolean } = {}
 ): Promise<OrderImportResult> {
   const hours = opts.hours ?? 48;
   const minAgeMs = opts.minAgeMs ?? 10 * 60_000;
@@ -50,7 +52,7 @@ export async function importMissedShopifyOrders(
   let url: string | undefined = first.toString();
 
   const orders: any[] = [];
-  for (let page = 0; url && page < 4; page++) {
+  for (let page = 0; url && page < (opts.maxPages ?? 4); page++) {
     const res: Response = await fetch(url, { method: 'GET', headers: await headers(), cache: 'no-store', signal: AbortSignal.timeout(20_000) });
     if (!res.ok) throw new Error(`Shopify API ${res.status}: could not list recent orders`);
     const data = await res.json();
@@ -60,6 +62,7 @@ export async function importMissedShopifyOrders(
     url = m ? m[1] : undefined;
   }
   result.scanned = orders.length;
+  result.truncated = Boolean(url);
   if (orders.length === 0) return result;
 
   const known = await prisma.order.findMany({
@@ -77,7 +80,7 @@ export async function importMissedShopifyOrders(
     if (new Date(o.created_at).getTime() > cutoff) continue;
     if (result.imported.length >= maxImports) break;
     try {
-      await handleShopifyOrderWebhook(domain, o, 'orders/updated');
+      if (!opts.dryRun) await handleShopifyOrderWebhook(domain, o, 'orders/updated', { silent: opts.silent });
       result.imported.push(String(o.name || o.id));
     } catch (err: any) {
       result.failed.push({ name: String(o.name || o.id), error: String(err?.message || err).slice(0, 160) });
