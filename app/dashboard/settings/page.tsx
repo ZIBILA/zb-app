@@ -19,6 +19,8 @@ interface SettingsData {
   shiprocketEmail: string;
   shiprocketPassword: string;
   shiprocketToken: string;
+  shiprocketNewEmail: string;
+  shiprocketNewPassword: string;
   webhookSecret: string;
   whatsappPhoneId: string;
   whatsappToken: string;
@@ -148,6 +150,7 @@ export default function AdminSettingsPage() {
         'shopDomain', 'accessToken',
         'razorpayKeyId', 'razorpayKeySecret', 'codUpfrontAmount', 'codMaxOrderValue',
         'shiprocketEmail', 'shiprocketPassword', 'shiprocketToken', 'webhookSecret',
+        'shiprocketNewEmail', 'shiprocketNewPassword',
         'whatsappPhoneId', 'whatsappToken', 'firebaseProjectId', 'firebaseClientEmail',
         'firebasePrivateKey', 'sendgridApiKey', 'twilioAccountSid', 'twilioAuthToken', 'twilioPhoneNumber',
         'ringCarouselItems', 'claudeApiKey', 'claudeWebhookSecret'
@@ -267,10 +270,16 @@ export default function AdminSettingsPage() {
 
         {/* Logistics Group */}
         <SettingsGroup title="Logistics Services" icon={Truck}>
-           <SettingsRow label="Shiprocket Email" icon={Zap} description="Login Email">
+           <SettingsRow label="New Shiprocket Email" icon={Zap} description="API user email. Once email and password are saved, all new bookings use this account">
+              <InputField value={settings.shiprocketNewEmail!} onChange={set('shiprocketNewEmail')} />
+           </SettingsRow>
+           <SettingsRow label="New Shiprocket Password" icon={Zap} description="API user password">
+              <InputField value={settings.shiprocketNewPassword!} onChange={set('shiprocketNewPassword')} secret />
+           </SettingsRow>
+           <SettingsRow label="Shiprocket Email" icon={Zap} description="Old account: keeps existing shipments working">
               <InputField value={settings.shiprocketEmail!} onChange={set('shiprocketEmail')} />
            </SettingsRow>
-           <SettingsRow label="Shiprocket Password" icon={Zap} description="Login Password">
+           <SettingsRow label="Shiprocket Password" icon={Zap} description="Old account password">
               <InputField value={settings.shiprocketPassword!} onChange={set('shiprocketPassword')} secret />
            </SettingsRow>
            <SettingsRow label="Shiprocket Auth" icon={Zap} description="Cloud synchronization token">

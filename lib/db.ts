@@ -372,6 +372,10 @@ export function savePersistentSettings(updatedData: Record<string, any>) {
     const current = getPersistentSettings();
     const merged = { ...current, ...updatedData };
     delete merged.accessToken;
+    // This file is committed to git: keep the new account's credentials out of it.
+    delete merged.shiprocketNewEmail;
+    delete merged.shiprocketNewPassword;
+    delete merged.shiprocketNewToken;
     const dataDir = path.dirname(SETTINGS_FILE_PATH);
     if (!fs.existsSync(dataDir)) {
       fs.mkdirSync(dataDir, { recursive: true });

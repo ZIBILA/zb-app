@@ -11,6 +11,13 @@ import prisma from '@/lib/db';
 import * as crypto from 'crypto';
 import { normalizeCarrierStatus, REVERSE_SHIPMENT_TYPES } from '@/lib/logistics/status';
 import { toE164 } from '@/lib/shopify-phone';
+import {
+  accountColumn,
+  accountOfShipment,
+  pinnedAccount,
+  runWithAccount,
+  type ShiprocketAccount,
+} from '@/lib/logistics/accounts';
 
 // ─── Types ──────────────────────────────────────────────────────────
 
@@ -29,6 +36,8 @@ export interface TrackingStatus {
   estimatedDelivery: string | null;
   trackingUrl: string | null;
   events: TrackingEvent[];
+  /** Shiprocket account that answered a live lookup. */
+  account?: ShiprocketAccount;
 }
 
 export interface ShipmentResult {
@@ -136,63 +145,66 @@ async function refreshShiprocketToken(email: string, password: string): Promise<
   }
 }
 
+const ACCOUNT_FIELDS = {
+  old: { email: 'shiprocketEmail', password: 'shiprocketPassword', token: 'shiprocketToken' },
+  new: { email: 'shiprocketNewEmail', password: 'shiprocketNewPassword', token: 'shiprocketNewToken' },
+} as const;
+
+const SHOP_LOGISTICS_SELECT = {
+  id: true,
+  shiprocketToken: true,
+  shiprocketEmail: true,
+  shiprocketPassword: true,
+  shiprocketNewToken: true,
+  shiprocketNewEmail: true,
+  shiprocketNewPassword: true,
+  webhookSecret: true,
+} as const;
+
+/** The account that takes new bookings. */
+export async function getBookingAccount(): Promise<ShiprocketAccount> {
+  const shop = await prisma.shop.findFirst({ select: SHOP_LOGISTICS_SELECT });
+  return shop?.shiprocketNewEmail && shop?.shiprocketNewPassword ? 'new' : 'old';
+}
+
+async function currentAccount(): Promise<ShiprocketAccount> {
+  return pinnedAccount() ?? (await getBookingAccount());
+}
+
+/** Never falls back from one account to the other: a failed login must surface, not book elsewhere. */
 async function getLogisticsConfig(): Promise<LogisticsConfig> {
+  const mock = (webhookSecret = ''): LogisticsConfig => ({ provider: 'mock', baseUrl: '', apiKey: '', webhookSecret });
   try {
-    const shop = await prisma.shop.findFirst({
-      select: {
-        id: true,
-        shiprocketToken: true,
-        shiprocketEmail: true,
-        shiprocketPassword: true,
-        webhookSecret: true,
-      },
-    });
+    const account = await currentAccount();
+    const shop = await prisma.shop.findFirst({ select: SHOP_LOGISTICS_SELECT });
+    if (!shop) return mock();
 
-    if (!shop) return { provider: 'mock', baseUrl: '', apiKey: '', webhookSecret: '' };
+    const fields = ACCOUNT_FIELDS[account];
+    const email = shop[fields.email];
+    const password = shop[fields.password];
+    let token = shop[fields.token];
 
-    // Determine active provider — Shiprocket takes priority if email/pass or token exists
-    if (shop.shiprocketEmail && shop.shiprocketPassword) {
-      // Logic to check if token is valid (could ping an API or just refresh if missing)
-      let token = shop.shiprocketToken;
-      if (!token) {
-        token = await refreshShiprocketToken(shop.shiprocketEmail, shop.shiprocketPassword);
-        if (token) {
-          await prisma.shop.update({
-            where: { id: shop.id },
-            data: { shiprocketToken: token },
-          });
-        }
-      }
-
+    if (!token && email && password) {
+      token = await refreshShiprocketToken(email, password);
       if (token) {
-        return {
-          provider: 'shiprocket',
-          baseUrl: PROVIDER_PRESETS.shiprocket.baseUrl,
-          apiKey: token,
-          webhookSecret: shop.webhookSecret || '',
-        };
+        await prisma.shop.update({ where: { id: shop.id }, data: { [fields.token]: token } });
       }
     }
 
-    if (shop.shiprocketToken) {
-      return {
-        provider: 'shiprocket',
-        baseUrl: PROVIDER_PRESETS.shiprocket.baseUrl,
-        apiKey: shop.shiprocketToken,
-        webhookSecret: shop.webhookSecret || '',
-      };
+    if (!token) {
+      if (email) console.error(`[Logistics] Could not sign in to the ${account} Shiprocket account`);
+      return mock(shop.webhookSecret || '');
     }
 
-    // Fallback to mock provider
     return {
-      provider: 'mock',
-      baseUrl: '',
-      apiKey: '',
+      provider: 'shiprocket',
+      baseUrl: PROVIDER_PRESETS.shiprocket.baseUrl,
+      apiKey: token,
       webhookSecret: shop.webhookSecret || '',
     };
   } catch (err) {
     console.error('[Logistics] Config resolution failed:', err);
-    return { provider: 'mock', baseUrl: '', apiKey: '', webhookSecret: '' };
+    return mock();
   }
 }
 
@@ -237,11 +249,14 @@ async function logisticsApiFetch(
 
   if (res.status === 401 && retry && config.provider === 'shiprocket') {
     console.log('[Logistics] Shiprocket token expired, refreshing...');
-    const shop = await prisma.shop.findFirst({ select: { id: true, shiprocketEmail: true, shiprocketPassword: true } });
-    if (shop?.shiprocketEmail && shop?.shiprocketPassword) {
-      const newToken = await refreshShiprocketToken(shop.shiprocketEmail, shop.shiprocketPassword);
+    const fields = ACCOUNT_FIELDS[await currentAccount()];
+    const shop = await prisma.shop.findFirst({ select: SHOP_LOGISTICS_SELECT });
+    const email = shop?.[fields.email];
+    const password = shop?.[fields.password];
+    if (shop && email && password) {
+      const newToken = await refreshShiprocketToken(email, password);
       if (newToken) {
-        await prisma.shop.update({ where: { id: shop.id }, data: { shiprocketToken: newToken } });
+        await prisma.shop.update({ where: { id: shop.id }, data: { [fields.token]: newToken } });
         // Retry with new token
         return logisticsApiFetch(endpoint, method, body, false);
       }
@@ -297,6 +312,7 @@ async function persistShipmentAndDeliveryStatus(
       labelUrl: result.labelUrl || null,
       courier: result.courier,
       status: shipmentStatus,
+      shiprocketAccount: accountColumn(pinnedAccount()),
       rawDelhiveryResponse: shiprocketMeta ? JSON.stringify(shiprocketMeta) : undefined,
       events: JSON.stringify([
         {
@@ -341,7 +357,11 @@ async function persistShipmentAndDeliveryStatus(
  * Create a forward shipment for an order.
  * Returns tracking_number, tracking_url, and courier name.
  */
-export async function shipOrder(
+export async function shipOrder(...args: Parameters<typeof shipOrderPinned>): Promise<ShipmentResult> {
+  return runWithAccount(await getBookingAccount(), () => shipOrderPinned(...args));
+}
+
+async function shipOrderPinned(
   orderId: string,
   items: { title: string; sku?: string; quantity: number; price: number }[],
   address: {
@@ -631,7 +651,8 @@ export function mapShiprocketTrackingStatus(raw: unknown): string {
 /**
  * Get tracking status for a shipment by tracking number / AWB.
  */
-export async function getTrackingStatus(trackingNumber: string): Promise<TrackingStatus> {
+/** Null when the current account has no provider or the lookup failed. */
+async function fetchLiveTracking(trackingNumber: string): Promise<TrackingStatus | null> {
   const config = await getLogisticsConfig();
   const preset = PROVIDER_PRESETS[config.provider];
 
@@ -701,6 +722,29 @@ export async function getTrackingStatus(trackingNumber: string): Promise<Trackin
       console.error(`[Logistics] ${config.provider} getTrackingStatus failed:`, err.message);
     }
   }
+
+  return null;
+}
+
+export async function getTrackingStatus(trackingNumber: string): Promise<TrackingStatus> {
+  const row = await prisma.shipment.findFirst({
+    where: { OR: [{ trackingNumber }, { awb: trackingNumber }] },
+    orderBy: { createdAt: 'desc' },
+    select: { shiprocketAccount: true },
+  });
+  const bookingAccount = await getBookingAccount();
+  const first = pinnedAccount() ?? (row ? accountOfShipment(row) : bookingAccount);
+  // Until a new account is saved there is only one account to ask.
+  const accounts: ShiprocketAccount[] =
+    bookingAccount === 'new' ? [first, first === 'new' ? 'old' : 'new'] : [first];
+
+  let unknown: TrackingStatus | null = null;
+  for (const account of accounts) {
+    const live = await runWithAccount(account, () => fetchLiveTracking(trackingNumber));
+    if (live && live.status !== 'unknown') return { ...live, account };
+    unknown = unknown ?? live;
+  }
+  if (unknown) return unknown;
 
   // Fallback: read from DB
   const shipment = await prisma.shipment.findFirst({
@@ -897,6 +941,7 @@ export async function updateShiprocketOrderConsignee(input: {
   country?: string;
   phone: string;
   email?: string;
+  account: ShiprocketAccount;
 }): Promise<{ success: boolean; message?: string }> {
   const orderId = String(input.shiprocketOrderId || '').trim();
   if (!orderId) return { success: false, message: 'Missing Shiprocket order id' };
@@ -918,7 +963,7 @@ export async function updateShiprocketOrderConsignee(input: {
   }
 
   try {
-    await logisticsApiFetch('/orders/update/adhoc', 'POST', {
+    await runWithAccount(input.account, () => logisticsApiFetch('/orders/update/adhoc', 'POST', {
       order_id: /^\d+$/.test(orderId) ? Number(orderId) : orderId,
       billing_customer_name: consignee.billing_customer_name,
       billing_last_name: consignee.billing_last_name,
@@ -931,7 +976,7 @@ export async function updateShiprocketOrderConsignee(input: {
       billing_email: consignee.billing_email,
       billing_phone: consignee.billing_phone,
       shipping_is_billing: true,
-    });
+    }));
     return { success: true };
   } catch (err: any) {
     const message = String(err?.message || err);
@@ -1240,8 +1285,8 @@ export interface CourierOption {
   cod_charges: number;
 }
 
-let cachedPickupPincode: { pincode: string; expiresAt: number } | null = null;
-let cachedPickupLocation: { name: string; pincode: string; expiresAt: number } | null = null;
+const cachedPickupPincode = new Map<ShiprocketAccount, { pincode: string; expiresAt: number }>();
+const cachedPickupLocation = new Map<ShiprocketAccount, { name: string; pincode: string; expiresAt: number }>();
 
 type ShiprocketPickupAddress = {
   pickup_location?: string;
@@ -1262,10 +1307,12 @@ export async function resolveShiprocketPickupLocation(preferredName?: string): P
   const envName = (preferredName || process.env.SHIPROCKET_PICKUP_LOCATION || '').trim();
   const envPin = (process.env.SHIPROCKET_PICKUP_PINCODE || '').trim();
 
-  if (cachedPickupLocation && cachedPickupLocation.expiresAt > Date.now()) {
+  const account = await currentAccount();
+  const cached = cachedPickupLocation.get(account);
+  if (cached && cached.expiresAt > Date.now()) {
     // If env forces a specific name and cache matches, reuse; otherwise refresh when env differs
-    if (!envName || cachedPickupLocation.name.toLowerCase() === envName.toLowerCase()) {
-      return { name: cachedPickupLocation.name, pincode: cachedPickupLocation.pincode };
+    if (!envName || cached.name.toLowerCase() === envName.toLowerCase()) {
+      return { name: cached.name, pincode: cached.pincode };
     }
   }
 
@@ -1306,8 +1353,8 @@ export async function resolveShiprocketPickupLocation(preferredName?: string): P
     }
 
     if (pin && pin.length >= 6) {
-      cachedPickupLocation = { name, pincode: pin, expiresAt: Date.now() + 3600 * 1000 };
-      cachedPickupPincode = { pincode: pin, expiresAt: Date.now() + 3600 * 1000 };
+      cachedPickupLocation.set(account, { name, pincode: pin, expiresAt: Date.now() + 3600 * 1000 });
+      cachedPickupPincode.set(account, { pincode: pin, expiresAt: Date.now() + 3600 * 1000 });
     }
 
     return { name, pincode: pin || (process.env.WAREHOUSE_PIN || '121002').trim() };
@@ -1328,8 +1375,9 @@ export async function getShiprocketPickupPincode(pickupLocationName?: string): P
     return envPin;
   }
 
-  if (cachedPickupPincode && cachedPickupPincode.expiresAt > Date.now()) {
-    return cachedPickupPincode.pincode;
+  const cached = cachedPickupPincode.get(await currentAccount());
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.pincode;
   }
 
   const resolved = await resolveShiprocketPickupLocation(pickupLocationName);
@@ -1517,10 +1565,15 @@ async function assignCourierAwbAndPersist(
       );
     }
 
+    // A wallet refusal fails with every courier, so don't suggest switching.
+    if (/recharge|wallet|balance/i.test(String(carrierReason))) {
+      throw new Error(`Shiprocket: ${carrierReason}. Shipment is saved — recharge, then retry.`);
+    }
+
     throw new Error(
       `${courierName} could not assign an AWB` +
         `${errCode ? ` (${errCode})` : ''}` +
-        `${remarks ? `: ${remarks}` : ''}. ` +
+        `${remarks ? `: ${remarks}` : carrierReason !== errCode && carrierReason !== 'rejected' ? `: ${carrierReason}` : ''}. ` +
         `Try a different courier (another provider often works when one rejects). ` +
         `Shipment is saved — you can retry without recreating the order.`
     );
@@ -1608,6 +1661,12 @@ async function assignCourierAwbAndPersist(
  * Persists the Shiprocket shipment_id before AWB assign so failures can be resumed.
  */
 export async function bookShiprocketOrderWithCourier(
+  ...args: Parameters<typeof bookOrderPinned>
+): Promise<ShipmentResult> {
+  return runWithAccount(await getBookingAccount(), () => bookOrderPinned(...args));
+}
+
+async function bookOrderPinned(
   orderId: string,
   parcel: { weight: number; length: number; breadth: number; height: number },
   courierId: number,
@@ -1670,7 +1729,17 @@ export async function bookShiprocketOrderWithCourier(
   // (e.g. try another courier). Cannot assign AWB on a Shiprocket order that is
   // already cancelled — mark local draft dead and create a fresh SR order below.
   let rebookAfterSrCancelled = false;
-  if (existing && !isFakeExisting && !existing.awb) {
+  const draftInOtherAccount =
+    !!existing && !isFakeExisting && !existing.awb && accountOfShipment(existing) !== pinnedAccount();
+  if (existing && draftInOtherAccount) {
+    const cancelled = await cancelShipment(existing.trackingNumber!);
+    if (!cancelled.success) {
+      throw new Error(
+        `An unfinished booking for this order is still open in the ${accountOfShipment(existing)} Shiprocket ` +
+          `account and could not be cancelled: ${cancelled.message}`
+      );
+    }
+  } else if (existing && !isFakeExisting && !existing.awb) {
     const meta = parseShiprocketMeta(existing.rawDelhiveryResponse);
     if (meta?.shipment_id) {
       console.log(
@@ -2062,7 +2131,13 @@ export interface ReversePickupBooking {
  * chosen courier and request the pickup. Safe to call again after a partial failure: the
  * Shiprocket shipment id is persisted first and reused (no duplicate return orders).
  */
-export async function bookShiprocketReversePickup(args: {
+export async function bookShiprocketReversePickup(
+  args: Parameters<typeof bookReversePickupPinned>[0]
+): Promise<ReversePickupBooking> {
+  return runWithAccount(await getBookingAccount(), () => bookReversePickupPinned(args));
+}
+
+async function bookReversePickupPinned(args: {
   localOrderId: string;
   requestKind: 'return' | 'exchange';
   requestId: string;
@@ -2095,7 +2170,13 @@ export async function bookShiprocketReversePickup(args: {
   const DEAD_REVERSE_STATUSES = new Set([
     'cancelled', 'cancellation_requested', 'pickup_failed', 'undelivered', 'lost', 'rto', 'rto_delivered',
   ]);
-  const existing = priorRows.find((r: any) => !DEAD_REVERSE_STATUSES.has(normalizeCarrierStatus(r.status))) || null;
+  let existing = priorRows.find((r: any) => !DEAD_REVERSE_STATUSES.has(normalizeCarrierStatus(r.status))) || null;
+
+  if (existing && !existing.awb && accountOfShipment(existing) !== pinnedAccount()) {
+    const voided = await cancelReversePickupsForRequest({ orderId: args.localOrderId, requestId: args.requestId });
+    if (!voided.ok) throw new Error(voided.message);
+    existing = null;
+  }
 
   if (existing?.awb) {
     return {
@@ -2180,7 +2261,9 @@ export async function bookShiprocketReversePickup(args: {
     for (const dead of priorRows) {
       if (dead.awb && normalizeCarrierStatus(dead.status) === 'pickup_failed') {
         try {
-          await logisticsApiFetch('/orders/cancel/shipment/awbs', 'POST', { awbs: [dead.awb] });
+          await runWithAccount(accountOfShipment(dead), () =>
+            logisticsApiFetch('/orders/cancel/shipment/awbs', 'POST', { awbs: [dead.awb] })
+          );
         } catch (voidErr: any) {
           console.warn(`[Shiprocket] Could not void failed reverse AWB ${dead.awb}:`, voidErr?.message || voidErr);
         }
@@ -2210,6 +2293,7 @@ export async function bookShiprocketReversePickup(args: {
         courier: args.courierName,
         status: 'new',
         type: 'reverse_pickup',
+        shiprocketAccount: accountColumn(pinnedAccount()),
         rawDelhiveryResponse: JSON.stringify({ ...baseMeta, shipment_id: srShipmentId, order_id: srOrderId }),
       },
     });
@@ -2227,9 +2311,10 @@ export async function bookShiprocketReversePickup(args: {
   const assignPayload = assignData?.response?.data || assignData?.data || assignData;
   const awb = String(assignPayload?.awb_code || '').trim();
   if (!awb) {
+    const reason = String(assignPayload?.awb_assign_error || assignData?.message || '').trim();
     throw new Error(
-      `${args.courierName} could not assign an AWB for this pickup. Try a different courier — ` +
-        `the Shiprocket return order is saved, so retrying will not create a duplicate.`
+      `${args.courierName} could not assign an AWB for this pickup${reason ? `: ${reason}` : ''}. ` +
+        `The Shiprocket return order is saved, so retrying will not create a duplicate.`
     );
   }
   const finalCourier = assignPayload?.courier_name || args.courierName;
@@ -2284,6 +2369,15 @@ export async function bookShiprocketReversePickup(args: {
  * Assign AWB for an existing Shiprocket shipment (dashboard retry).
  */
 export async function assignShiprocketAwb(orderId: string): Promise<ShipmentResult> {
+  const shipment = await getLatestShipmentForOrder(orderId);
+  const account = accountOfShipment(shipment);
+  if (shipment && !shipment.awb && account !== (await getBookingAccount())) {
+    throw new Error('This unfinished booking is in the old Shiprocket account. Use "Book with courier" instead.');
+  }
+  return runWithAccount(account, () => assignAwbPinned(orderId));
+}
+
+async function assignAwbPinned(orderId: string): Promise<ShipmentResult> {
   const config = await getLogisticsConfig();
   if (config.provider !== 'shiprocket') {
     throw new Error('Shiprocket is not the active logistics provider');
@@ -2404,7 +2498,12 @@ async function requestShiprocketPickup(shipmentId: string | number): Promise<{
  * Schedule courier pickup for a Shiprocket shipment (API / legacy callers).
  * Forward booking now auto-requests pickup after AWB; this remains idempotent.
  */
-export async function generateShiprocketPickup(orderId: string): Promise<{
+export async function generateShiprocketPickup(orderId: string): ReturnType<typeof generatePickupPinned> {
+  const account = accountOfShipment(await getLatestShipmentForOrder(orderId));
+  return runWithAccount(account, () => generatePickupPinned(orderId));
+}
+
+async function generatePickupPinned(orderId: string): Promise<{
   success: boolean;
   message: string;
   pickup_scheduled_date?: string | null;
@@ -2458,7 +2557,12 @@ export async function generateShiprocketPickup(orderId: string): Promise<{
 /**
  * Generate shipping label PDF URL from Shiprocket.
  */
-export async function generateShiprocketLabel(orderId: string): Promise<{ labelUrl: string }> {
+export async function generateShiprocketLabel(orderId: string): ReturnType<typeof generateLabelPinned> {
+  const account = accountOfShipment(await getLatestShipmentForOrder(orderId));
+  return runWithAccount(account, () => generateLabelPinned(orderId));
+}
+
+async function generateLabelPinned(orderId: string): Promise<{ labelUrl: string }> {
   const config = await getLogisticsConfig();
   if (config.provider !== 'shiprocket') {
     throw new Error('Shiprocket is not the active logistics provider');
@@ -2495,7 +2599,12 @@ export async function generateShiprocketLabel(orderId: string): Promise<{ labelU
 /**
  * Generate invoice PDF URL from Shiprocket (POST /orders/print/invoice).
  */
-export async function generateShiprocketInvoice(orderId: string): Promise<{ invoiceUrl: string }> {
+export async function generateShiprocketInvoice(orderId: string): ReturnType<typeof generateInvoicePinned> {
+  const account = accountOfShipment(await getLatestShipmentForOrder(orderId));
+  return runWithAccount(account, () => generateInvoicePinned(orderId));
+}
+
+async function generateInvoicePinned(orderId: string): Promise<{ invoiceUrl: string }> {
   const config = await getLogisticsConfig();
   if (config.provider !== 'shiprocket') {
     throw new Error('Shiprocket is not the active logistics provider');
@@ -2558,6 +2667,14 @@ function isShiprocketAlreadyCancellingOrCancelled(err: unknown): boolean {
  * Cancel a shipment (only if in Confirmed/Packed state).
  */
 export async function cancelShipment(trackingNumber: string): Promise<{ success: boolean; message: string }> {
+  const row = await prisma.shipment.findFirst({
+    where: { OR: [{ trackingNumber }, { awb: trackingNumber }] },
+    orderBy: { createdAt: 'desc' },
+  });
+  return runWithAccount(accountOfShipment(row), () => cancelShipmentPinned(trackingNumber));
+}
+
+async function cancelShipmentPinned(trackingNumber: string): Promise<{ success: boolean; message: string }> {
   const config = await getLogisticsConfig();
   const preset = PROVIDER_PRESETS[config.provider];
 
@@ -2588,6 +2705,13 @@ export async function cancelShipment(trackingNumber: string): Promise<{ success:
   ];
   if (!cancellableStatuses.includes(shipment.status)) {
     return { success: false, message: `Cannot cancel shipment in "${shipment.status}" state. Only cancellable in: ${cancellableStatuses.join(', ')}` };
+  }
+
+  if (config.provider !== 'shiprocket' && parseShiprocketMeta(shipment.rawDelhiveryResponse)) {
+    return {
+      success: false,
+      message: `Could not sign in to the ${accountOfShipment(shipment)} Shiprocket account. Nothing was cancelled.`,
+    };
   }
 
   /** True when Shiprocket reported cancel already in progress (not final Canceled yet). */
@@ -2807,8 +2931,6 @@ export async function cancelReversePickupsForRequest(args: {
   });
   if (rows.length === 0) return { ok: true, message: 'No reverse pickup booked', voidedAwbs: [] };
 
-  const config = await getLogisticsConfig();
-  const preset = PROVIDER_PRESETS[config.provider];
   const voidedAwbs: string[] = [];
 
   for (const row of rows) {
@@ -2827,11 +2949,24 @@ export async function cancelReversePickupsForRequest(args: {
       };
     }
 
+    const account = accountOfShipment(row);
+    const config = await runWithAccount(account, getLogisticsConfig);
+    const preset = PROVIDER_PRESETS[config.provider];
+    if (config.provider !== 'shiprocket' && meta) {
+      return {
+        ok: false,
+        message: `Could not sign in to the ${account} Shiprocket account. Pickup was not cancelled.`,
+        voidedAwbs,
+      };
+    }
+
     if (config.provider === 'shiprocket' && preset) {
       let awbVoided = !hasRealAwb;
       if (hasRealAwb) {
         try {
-          await logisticsApiFetch('/orders/cancel/shipment/awbs', 'POST', { awbs: [awb] });
+          await runWithAccount(account, () =>
+            logisticsApiFetch('/orders/cancel/shipment/awbs', 'POST', { awbs: [awb] })
+          );
           awbVoided = true;
         } catch (err: any) {
           if (isShiprocketAlreadyCancellingOrCancelled(err)) {
@@ -2849,9 +2984,11 @@ export async function cancelReversePickupsForRequest(args: {
 
       if (srOrderId) {
         try {
-          await logisticsApiFetch(preset.endpoints.cancelShipment, 'POST', {
-            ids: [Number(srOrderId) || srOrderId],
-          });
+          await runWithAccount(account, () =>
+            logisticsApiFetch(preset.endpoints.cancelShipment, 'POST', {
+              ids: [Number(srOrderId) || srOrderId],
+            })
+          );
         } catch (err: any) {
           if (!isShiprocketAlreadyCancellingOrCancelled(err)) {
             if (!awbVoided) {

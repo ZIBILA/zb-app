@@ -26,6 +26,7 @@ import {
   parseShiprocketMeta,
   type TrackingStatus,
 } from '@/lib/services/logistics';
+import { accountColumn, accountOfShipment, runWithAccount } from '@/lib/logistics/accounts';
 import { isReverseShipmentType, REVERSE_SHIPMENT_TYPES } from '@/lib/logistics/status';
 
 export interface ShipmentScanEvent {
@@ -427,7 +428,9 @@ export async function refreshShipmentFromCarrier(shipmentId: string): Promise<{
   // Cancellation in progress: courier tracking can't see order-level cancels, so ask
   // Shiprocket for the real ORDER status and apply it (Cancelled clears the AWB).
   if (normalizeCarrierStatus(shipment.status) === 'cancellation_requested' && meta?.order_id) {
-    const actual = await getShiprocketOrderCancelState(meta.order_id);
+    const actual = await runWithAccount(accountOfShipment(shipment), () =>
+      getShiprocketOrderCancelState(meta.order_id)
+    );
     if (actual.state === 'cancelled' || actual.state === 'cancellation_requested') {
       const rawStatus =
         actual.raw || (actual.state === 'cancelled' ? 'Canceled' : 'Cancellation Requested');
@@ -463,6 +466,14 @@ export async function refreshShipmentFromCarrier(shipmentId: string): Promise<{
     const tracking = await getTrackingStatus(ref || String(shipment.trackingNumber));
     if (!tracking || tracking.status === 'unknown') {
       return { provider, tracking, result: null };
+    }
+
+    // Remember which account answered, so label / cancel on this shipment go to the right one.
+    if (tracking.account && tracking.account !== accountOfShipment(shipment)) {
+      await prisma.shipment.update({
+        where: { id: shipment.id },
+        data: { shiprocketAccount: accountColumn(tracking.account) },
+      });
     }
 
     const result = await applyShipmentStatusUpdate({

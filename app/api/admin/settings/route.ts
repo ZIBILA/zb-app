@@ -20,6 +20,8 @@ function envSettings() {
     razorpayKeySecret: '',
     shiprocketEmail: '',
     shiprocketToken: '',
+    shiprocketNewEmail: '',
+    shiprocketNewPassword: '',
     webhookSecret: '',
     whatsappPhoneId: '',
     whatsappToken: '',
@@ -148,6 +150,7 @@ export async function PATCH(req: Request) {
       'razorpayKeyId', 'razorpayKeySecret',
       'codUpfrontAmount',
       'shiprocketEmail', 'shiprocketPassword', 'shiprocketToken', 'webhookSecret',
+      'shiprocketNewEmail', 'shiprocketNewPassword',
       'whatsappPhoneId', 'whatsappToken', 'firebaseProjectId', 'firebaseClientEmail',
       'firebasePrivateKey', 'sendgridApiKey', 'twilioAccountSid', 'twilioAuthToken', 'twilioPhoneNumber',
       'heroImage', 'heroVideo', 'heroVideoMobile', 'heroTitle', 'heroSubtitle', 'heroButtonText',
@@ -213,7 +216,17 @@ export async function PATCH(req: Request) {
 
     if (bodyDomain && !data.domain) data.domain = bodyDomain;
 
-    const { updateShopSettings } = await import('@/lib/db');
+    const { updateShopSettings, getPrimaryShop } = await import('@/lib/db');
+
+    // A changed login must not keep using the previous login's cached token.
+    if (data.shiprocketNewEmail !== undefined || data.shiprocketNewPassword !== undefined) {
+      if (typeof data.shiprocketNewEmail === 'string') data.shiprocketNewEmail = data.shiprocketNewEmail.trim();
+      const current = await getPrimaryShop({ shiprocketNewEmail: true, shiprocketNewPassword: true });
+      const changed = (['shiprocketNewEmail', 'shiprocketNewPassword'] as const).some(
+        (k) => data[k] !== undefined && data[k] !== (current?.[k] ?? '')
+      );
+      if (changed) data.shiprocketNewToken = null;
+    }
     const updatedSettings = await updateShopSettings(data);
 
     try {
