@@ -8,7 +8,13 @@ import { shouldHonorShopifyOrderCancel } from '@/lib/services/orderLifecycleServ
  * (orders/*) and by the order poller (lib/services/shopifyOrderImport.ts) that catches orders whose
  * webhook never arrived (e.g. orders typed into Shopify admin while the subscription was missing).
  */
-export async function handleShopifyOrderWebhook(shop: string, orderData: any, topic?: string) {
+export async function handleShopifyOrderWebhook(
+  shop: string,
+  orderData: any,
+  topic?: string,
+  /** silent: record the order only. No customer messages, no refunds (used to backfill old orders). */
+  opts: { silent?: boolean } = {}
+) {
   let shopRecord = await prisma.shop.findUnique({ where: { domain: shop } });
   if (!shopRecord) {
      shopRecord = await prisma.shop.create({ data: { domain: shop, accessToken: 'dummy_for_webhook' }});
@@ -419,7 +425,7 @@ export async function handleShopifyOrderWebhook(shop: string, orderData: any, to
   }
 
   // Only refund when we actually honored a customer-facing cancel (not protected paid ₹0).
-  if (finalStatus === 'cancelled' && honorShopifyCancel) {
+  if (finalStatus === 'cancelled' && honorShopifyCancel && !opts.silent) {
     try {
       const { processOrderRefund } = await import('@/lib/services/refundService');
       await processOrderRefund(order.id);
@@ -503,7 +509,7 @@ export async function handleShopifyOrderWebhook(shop: string, orderData: any, to
 
   // Trigger WhatsApp Notifications
   const phone = orderData.customer?.phone || orderData.billing_address?.phone || orderData.shipping_address?.phone || dbCustomer?.phone;
-  if (phone) {
+  if (phone && !opts.silent) {
     try {
       const { getWhatsAppSetting } = await import('@/lib/whatsapp/logger');
       let orderIdStr = orderData.order_number || orderData.id?.toString();

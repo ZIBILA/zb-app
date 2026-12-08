@@ -7,6 +7,7 @@ import { requestEligibilityError, isCodOrder, resolveRefundMethod } from "@/lib/
 import { resolveRequestCustomer } from "@/lib/requestAuth";
 import { resolveRazorpayCredentials } from "@/lib/razorpay-credentials";
 import { assertCapturedCharge } from "@/lib/razorpay-payment";
+import { fetchProductById } from "@/lib/shopify-admin";
 
 /**
  * Prove that a Razorpay payment is real, captured, for at least `expectedRupees`, belongs to the
@@ -68,6 +69,24 @@ async function verifyExchangePayment(
   }
 
   return paymentId;
+}
+
+/**
+ * The price the exchange screen showed: the first variant's price in Shopify now (as in lib/shopify-admin
+ * flattenProduct). The saved Product.price is only refreshed by a sync, and charging against it asked for money
+ * the shopper was never shown ("Payment details are incomplete" on a ₹0 difference).
+ */
+async function currentPrice(product: { shopifyProductId: string | null; price: number | null }): Promise<number> {
+  const id = String(product.shopifyProductId || "").split("/").pop();
+  if (id) {
+    try {
+      const live = parseFloat((await fetchProductById(id))?.variants?.[0]?.price || "");
+      if (Number.isFinite(live) && live > 0) return live;
+    } catch (err: any) {
+      console.warn(`[Exchange] Live price lookup failed for product ${id}:`, err?.message || err);
+    }
+  }
+  return product.price || 0;
 }
 
 export async function POST(req: Request) {
@@ -176,7 +195,7 @@ export async function POST(req: Request) {
 
       // Calculate the price difference for this item
       const originalPrice = orderItem.price || 0;
-      const newPrice = newProduct.price || 0;
+      const newPrice = await currentPrice(newProduct);
       // Never trust the client quantity: 1..ordered quantity, whole units only.
       const orderedQty = Math.max(1, Math.floor(Number(orderItem.quantity) || 1));
       const exchangeQty = Math.min(orderedQty, Math.max(1, Math.floor(Number(item.quantity) || 1)));

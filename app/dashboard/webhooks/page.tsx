@@ -6,6 +6,8 @@ export const dynamic = 'force-dynamic';
 
 export default async function WebhooksPage() {
   const events = await prisma.webhookEvent.findMany({
+    // Checkout attempt records (lib/services/checkoutAttempts.ts) share the table but are not webhooks.
+    where: { source: { not: 'checkout-attempt' } },
     orderBy: { createdAt: 'desc' },
     take: 50,
   });
