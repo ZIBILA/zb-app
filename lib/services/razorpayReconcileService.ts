@@ -19,6 +19,7 @@
  * are finished. One admin email per run lists everything it did; a silent
  * webhook is called out in it.
  */
+import { restoreCheckoutAttempt } from '@/lib/services/checkoutAttempts';
 import prisma from '@/lib/db';
 import { createRazorpayClient, type RazorpayClientLike } from '@/lib/razorpay-client';
 import { isCapturedPaymentEntity, paymentAmountRupees } from '@/lib/razorpay-payment';
@@ -294,7 +295,11 @@ export async function reconcileRazorpayPayments(
     const amount = paymentAmountRupees(payment);
     const base = { paymentId, razorpayOrderId: rzpOrderId, amountRupees: amount };
     try {
-      const local = (rzpOrderId && byRzpOrder.get(rzpOrderId)) || byPaymentId.get(paymentId) || null;
+      let local = (rzpOrderId && byRzpOrder.get(rzpOrderId)) || byPaymentId.get(paymentId) || null;
+      // Paid on an earlier checkout attempt: restore it and confirm it like any other pending order.
+      if (!local && rzpOrderId && (await restoreCheckoutAttempt(rzpOrderId))) {
+        local = await prisma.order.findUnique({ where: { razorpayOrderId: rzpOrderId } });
+      }
 
       if (!local) {
         if (!rzpOrderId) {

@@ -82,6 +82,9 @@ model Shop {
   spotlightCollection      String?    @default("tshirts")
   spotlightProducts        String?    @default("")
   shiprocketPassword       String?
+  shiprocketNewEmail       String?
+  shiprocketNewPassword    String?
+  shiprocketNewToken       String?
   firebaseClientEmail      String?
   firebasePrivateKey       String?
   firebaseProjectId        String?
@@ -544,6 +547,8 @@ model Shipment {
   awb                  String?   @unique
   labelUrl             String?
   rawDelhiveryResponse String?
+  /// 'new' = booked in the new Shiprocket account; NULL = the original account.
+  shiprocketAccount    String?
   order                Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
 
   @@index([orderId])

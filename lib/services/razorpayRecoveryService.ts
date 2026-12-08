@@ -1,3 +1,4 @@
+import { restoreCheckoutAttempt } from '@/lib/services/checkoutAttempts';
 import prisma from '@/lib/db';
 import { assignUniversalOrderNumber } from '@/lib/orderNumber';
 import { createRazorpayClient, type RazorpayClientLike } from '@/lib/razorpay-client';
@@ -41,6 +42,9 @@ export async function recoverOrphanedRazorpayOrder(options: RecoveryOptions): Pr
   } = options;
 
   try {
+    // A retried checkout may have moved the saved order off this Razorpay order: take it back first.
+    await restoreCheckoutAttempt(razorpayOrderId);
+
     // 1. Check if Order already exists for this razorpayOrderId
     const existingOrder = await prisma.order.findUnique({
       where: { razorpayOrderId },

@@ -14,6 +14,7 @@ import { toE164 } from '@/lib/shopify-phone';
 import { normalizeOrderShippingAddress } from '@/lib/order-shipping-address';
 import { resolveOutboundShipment, getOrderTracking } from '@/lib/services/orderTracking';
 import { parseShiprocketMeta, updateShiprocketOrderConsignee } from '@/lib/services/logistics';
+import { accountOfShipment } from '@/lib/logistics/accounts';
 import { fetchProductById, updateShopifyOrderAddress, shopifyGraphqlFetch } from '@/lib/shopify-admin';
 import type { Principal } from '@/lib/ai/principal';
 import { AWB_LOCK_MESSAGE, indianMobileOk, pinOk, normalizeSize, isAwbLocked } from './aiSupportMutationRules';
@@ -124,7 +125,7 @@ async function syncShopifyAddress(order: {
 
 async function syncShiprocketAddress(order: {
   id: string;
-  shipments?: Array<{ awb?: string | null; trackingNumber?: string | null; rawDelhiveryResponse?: string | null; status?: string | null }>;
+  shipments?: Array<{ awb?: string | null; trackingNumber?: string | null; rawDelhiveryResponse?: string | null; status?: string | null; shiprocketAccount?: string | null }>;
 }, addr: ReturnType<typeof normalizeOrderShippingAddress>) {
   const draft = (order.shipments || []).find((s) => {
     const meta = parseShiprocketMeta(s.rawDelhiveryResponse);
@@ -135,6 +136,7 @@ async function syncShiprocketAddress(order: {
 
   return updateShiprocketOrderConsignee({
     shiprocketOrderId: meta.order_id,
+    account: accountOfShipment(draft),
     name: addr.name,
     address1: addr.address1,
     address2: addr.address2,

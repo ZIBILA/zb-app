@@ -92,13 +92,29 @@ export const WAS_PLACED_WHERE = {
   ],
 };
 
+/**
+ * A condition on a nullable column that is plainly false for NULL. Needed under NOT: SQL's NOT (NULL LIKE 'x%') is
+ * not true, so a bare startsWith there also drops every row with no value (Shopify admin orders have no ZB number).
+ */
+const set = (field: string, match: Record<string, unknown>) => ({ AND: [{ [field]: { not: null } }, { [field]: match }] });
+
+export const COD_ORDER_WHERE = {
+  OR: [
+    set('paymentMethod', { equals: 'cod', mode: 'insensitive' }),
+    set('tags', { contains: 'cod', mode: 'insensitive' }),
+    set('note', { contains: 'cod order', mode: 'insensitive' }),
+    set('note', { contains: 'upfront fee paid', mode: 'insensitive' }),
+    { paymentStatus: { in: ['cod_upfront_paid', 'partially_paid'] } },
+  ],
+};
+
 /** Records that are never real orders, whatever else they say. */
 export const NEVER_PLACED_WHERE = {
   OR: [
-    { internalOrderNumber: { startsWith: 'ZBPF' } },
+    set('internalOrderNumber', { startsWith: 'ZBPF' }),
     {
       AND: [
-        { internalOrderNumber: { startsWith: 'ZBPP' } },
+        set('internalOrderNumber', { startsWith: 'ZBPP' }),
         { paymentStatus: { in: ['pending', 'payment_pending', 'failed', 'payment_failed'] } },
       ],
     },

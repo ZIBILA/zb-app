@@ -8,6 +8,7 @@
  * webhook signature validation instead (excluded from middleware matcher).
  */
 
+import { restoreCheckoutAttempt } from "@/lib/services/checkoutAttempts";
 import { NextResponse, NextRequest } from "next/server";
 import crypto from "crypto";
 import prisma from "@/lib/db";
@@ -92,6 +93,7 @@ export async function POST(req: NextRequest) {
         const razorpayPaymentId = payment?.id;
 
         if (razorpayOrderId) {
+          await restoreCheckoutAttempt(razorpayOrderId);
           const order = await prisma.order.findFirst({
             where: { razorpayOrderId },
             include: { 
