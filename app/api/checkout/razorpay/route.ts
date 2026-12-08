@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { recordCheckoutAttempt } from '@/lib/services/checkoutAttempts';
 import Razorpay from "razorpay";
 import { getServerSession } from "next-auth/next";
 import { authOptions } from "@/app/api/auth/[...nextauth]/options";
@@ -612,6 +613,9 @@ export async function POST(req: Request) {
         );
       }
     }
+
+    // So a late payment on this Razorpay order still finds the order after a retry moves it on.
+    if (localOrderId) await recordCheckoutAttempt(localOrderId, rzpOrder.id);
 
     // Tracking only (no effect on payment/order logic): remember the shopper's
     // Snap click context so a webhook-completed order can still be attributed.

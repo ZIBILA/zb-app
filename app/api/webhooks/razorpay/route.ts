@@ -1,3 +1,4 @@
+import { restoreCheckoutAttempt } from '@/lib/services/checkoutAttempts';
 import { NextResponse } from 'next/server';
 import crypto from 'crypto';
 import prisma from '@/lib/db';
@@ -97,6 +98,8 @@ export async function POST(req: Request) {
         paymentLog('warn', 'webhook', { message: 'Received payment without order_id', razorpayPaymentId });
         return NextResponse.json({ success: true, message: 'No order ID found' });
       }
+
+      await restoreCheckoutAttempt(razorpayOrderId);
 
       // Check if order exists in local DB
       const order = await prisma.order.findUnique({
